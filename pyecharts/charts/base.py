@@ -201,22 +201,24 @@ class Base(ChartMixin):
             ] = self.load_javascript().load_javascript_contents()
 
 
-def _render_series(options: dict) -> dict:
+def _render_series(options: dict, frames: Sequence = ()) -> dict:
     """
     Replace the series that have a `rendered` method, because some of their options
     depend on the data. The chart keeps its own, as the data can still change.
+
+    In a Timeline they get the options of all frames, as ECharts merges these.
     """
     if not isinstance(options, dict):
         return options
     result = dict(options)
     # Timeline keeps the options of its charts one level deeper.
     if isinstance(options.get("baseOption"), dict):
-        frames = options.get("options") or []
-        result["baseOption"] = _render_series(options["baseOption"])
-        result["options"] = [_render_series(frame) for frame in frames]
+        frames = [options["baseOption"], *(options.get("options") or [])]
+        rendered = [_render_series(frame, frames) for frame in frames]
+        result["baseOption"], result["options"] = rendered[0], rendered[1:]
     if isinstance(options.get("series"), (list, tuple)):
         result["series"] = [
-            item.rendered() if hasattr(item, "rendered") else item
+            item.rendered(options, frames) if hasattr(item, "rendered") else item
             for item in options["series"]
         ]
     return result

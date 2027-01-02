@@ -4,6 +4,7 @@ import pickle
 import re
 import unittest
 from decimal import Decimal
+from itertools import permutations
 from unittest.mock import patch
 
 import numpy as np
@@ -67,6 +68,29 @@ class TestFunnelChart(unittest.TestCase):
         self.assertEqual(100, get_max(visits, max_=100))
         self.assertIsNone(get_max(visits, max_=None))
 
+    def test_funnel_max_of_strings(self):
+        for text, expected in (
+            # JavaScript reads these as numbers
+            ("1000", 1000),
+            ("\u00a0+1.e3\n", 1000),
+            ("0x400", 1024),
+            ("0b1111101000", 1000),
+            ("0O1750", 1000),
+            # Python reads these as well, but JavaScript doesn't
+            ("1_000", 100),
+            ("0x4_00", 100),
+            ("\uff11\uff10\uff10\uff10", 100),
+            # Not a number, or too large for one
+            ("1,000", 100),
+            ("Infinity", 100),
+            ("1e400", 100),
+            ("0x" + "f" * 300, 100),
+        ):
+            with self.subTest(text=text):
+                chart = Funnel().add("a", [("A", 80), ("B", 20), ("C", text)])
+                series = json.loads(chart.dump_options())["series"]
+                self.assertEqual(expected, series[0]["max"])
+
     def test_funnel_max_of_the_encoded_value(self):
         first_is_high = [("A", [1000, 80]), ("B", [500, 20])]
         second_is_high = [("A", [80, 1000]), ("B", [20, 400])]
@@ -121,6 +145,72 @@ class TestFunnelChart(unittest.TestCase):
             chart = Funnel().add("b", [("A", 1000), ("B", 500)], max_=max_)
             series = json.loads(chart.dump_options())["series"]
             self.assertEqual(100, series[0]["max"])
+
+    def test_funnel_max_of_json_options(self):
+        # JSON only has the number, so the rendered options have to be used for it
+        chart = Funnel().add("a", [("A", 1000), ("B", 500)])
+        rendered = chart.dump_options_with_quotes()
+        raw = json.dumps(chart.options, default=lambda value: value.opts)
+        for options, expected in ((rendered, 1000), (raw, 100)):
+            other = Funnel()
+            other.options = json.loads(options)
+            series = json.loads(other.dump_options())["series"]
+            self.assertEqual(expected, series[0]["max"])
+
+    def test_funnel_max_in_a_timeline(self):
+        high = [("A", [1000, 8]), ("B", [500, 2])]
+        low = [("A", [80, 8]), ("B", [20, 2])]
+        left_out = Funnel().add("a", high)
+        given = Funnel().add("a", low, max_=100)
+
+        def get_max(*charts):
+            timeline = Timeline()
+            for chart in charts:
+                timeline.add(chart, str(len(timeline.options["options"])))
+            frames = json.loads(timeline.dump_options_with_quotes())["options"]
+            return [frame["series"][0].get("max") for frame in frames]
+
+        charts = [left_out, Funnel().add("a", low), given]
+        self.assertEqual([1000, 100, 100], get_max(*charts))
+        # A funnel without a maximum keeps that of the frame shown before, which is 100
+        none = Funnel().add("a", low, max_=None)
+        empty = Funnel().add("a", low, max_="")
+        for other in (none, empty):
+            for charts in permutations([left_out, other, given]):
+                expected = [None if chart is other else 100 for chart in charts]
+                self.assertEqual(expected, get_max(*charts))
+        self.assertEqual(1000, left_out.get_options()["series"][0]["max"])
+
+        # It keeps `encode` as well, so this has to be the same in all frames
+        for encode, other_encode, expected in (
+            ({"value": 0}, {"value": 0}, 1000),
+            ({"value": 0}, {"value": 1}, 100),
+            (None, {"value": 1}, 100),
+            (None, {"x": 0}, 100),
+            (None, JsCode("{value: 1}"), 100),
+        ):
+            first = Funnel().add("a", high, encode=encode)
+            second = Funnel().add("a", low, encode=other_encode)
+            self.assertEqual([expected, 100], get_max(first, second))
+
+        # A frame that was changed by hand can have nothing but data
+        for series in ([{"data": [80, 20]}], JsCode("[{data: [80, 20]}]")):
+            timeline = Timeline().add(left_out, "1").add(left_out, "2")
+            timeline.options["options"][1]["series"] = series
+            frames = json.loads(timeline.dump_options_with_quotes())["options"]
+            self.assertEqual(100, frames[0]["series"][0]["max"])
+
+    def test_funnel_max_with_hidden_items(self):
+        data = [("Total", 5000), ("A", 80), ("B", 40)]
+        for legend_opts, expected in (
+            (opts.LegendOpts(selected_map={"Total": True}), 5000),
+            (opts.LegendOpts(selected_map={"Total": False}), 100),
+            (opts.LegendOpts(selected_mode="single"), 100),
+        ):
+            chart = Funnel().add("a", data).set_global_opts(legend_opts=legend_opts)
+            timeline = Timeline().add(chart, "1")
+            for options in (chart.get_options(), timeline.get_options()["options"][0]):
+                self.assertEqual(expected, options["series"][0]["max"])
 
     def test_funnel_max_in_other_charts_and_copies(self):
         data = [("A", 1000), ("B", 500)]
